@@ -36,7 +36,7 @@ _TRANSITIONS = {
     ("tunneled", "forward"): "forwarded",
     ("tunneled", "drop"): "dropped",
     ("forwarded", "drop"): "dropped",
-    ("forwarded", "release"): "forwarded",
+    ("forwarded", "release"): "released",
 }
 _NEED_STATE = {
     "tunnel": ("idle",),
@@ -59,19 +59,21 @@ _EMPTY = {
 }
 
 
-def _blob(text):
-    if not isinstance(text, str):
+def _lower(value):
+    if not isinstance(value, str):
         raise ValueError(_ERROR)
-    body = text.strip().lower()
+    return value.lower()
+
+
+def _blob(text):
+    body = _lower(text)
     if not body or len(body) % 2 or set(body) - _HEX:
         raise ValueError(_ERROR)
     return bytes.fromhex(body)
 
 
 def _hexbytes(value):
-    if not isinstance(value, str):
-        raise ValueError(_ERROR)
-    text = value.strip().lower()
+    text = _lower(value)
     if len(text) % 2 or set(text) - _HEX:
         raise ValueError(_ERROR)
     return bytes.fromhex(text)
@@ -79,9 +81,7 @@ def _hexbytes(value):
 
 def parse_teid(value):
     """Return one tunnel endpoint identifier as eight lowercase hex digits."""
-    if not isinstance(value, str):
-        raise ValueError(_ERROR)
-    text = value.strip().lower()
+    text = _lower(value)
     if len(text) != 8 or set(text) - _HEX:
         raise ValueError(_ERROR)
     return text
@@ -102,12 +102,12 @@ def _chain(body, offset):
         if len(exts) >= MAX_EXT:
             raise ValueError(_ERROR)
         kind = block[0]
-        if kind < previous:
+        if kind <= previous:
             raise ValueError(_ERROR)
         size = block[1]
         if size > MAX_EXT_LEN:
             raise ValueError(_ERROR)
-        span = 2 + size
+        span = _OPTIONAL * ((2 + size + _OPTIONAL - 1) // _OPTIONAL)
         if offset + span > len(body):
             raise ValueError(_ERROR)
         if any(body[offset + 2 + size:offset + span]):
@@ -123,19 +123,21 @@ def parse_header(text):
     if len(raw) < _HEADER:
         raise ValueError(_ERROR)
     first = raw[0]
-    version = first >> 5
-    if version < MANDATED_VERSION:
+    version = (first >> 5) & 0x07
+    if version != MANDATED_VERSION:
+        raise ValueError(_ERROR)
+    if not first & 0x10:
         raise ValueError(_ERROR)
     if first & 0x08:
         raise ValueError(_ERROR)
     flags = first & 0x07
-    e = 1 if flags & 0x04 else 0
-    s = 1 if flags & 0x02 else 0
-    pn = 1 if flags & 0x02 else 0
+    e = (flags >> 2) & 0x01
+    s = (flags >> 1) & 0x01
+    pn = flags & 0x01
     msgtype = raw[1]
-    if msgtype == 0:
+    if msgtype != GPDU:
         raise ValueError(_ERROR)
-    length = int.from_bytes(raw[2:4], "little")
+    length = int.from_bytes(raw[2:4], "big")
     if len(raw) != _HEADER + length:
         raise ValueError(_ERROR)
     body = raw[_HEADER:]
@@ -143,7 +145,7 @@ def parse_header(text):
     npdu = 0
     nxt = 0
     offset = 0
-    if s:
+    if e or s or pn:
         if len(body) < _OPTIONAL:
             raise ValueError(_ERROR)
         seq = int.from_bytes(body[0:2], "big")
@@ -191,7 +193,8 @@ def encode_header(record):
         npdu = int(record["npdu"])
         exts = tuple(record["exts"])
         payload = _hexbytes(record["payload"])
-    except (KeyError, TypeError, ValueError):
+        nxt = int(record.get("next_ext", exts[0][0] if exts else 0))
+    except (KeyError, TypeError, ValueError, IndexError):
         raise ValueError(_ERROR) from None
     for flag in (e, s, pn):
         if flag not in (0, 1):
@@ -200,20 +203,30 @@ def encode_header(record):
         raise ValueError(_ERROR)
     if not 0 <= seq <= 0xFFFF or not 0 <= npdu <= 0xFF:
         raise ValueError(_ERROR)
+    if not 0 <= nxt <= 0xFF:
+        raise ValueError(_ERROR)
+    if s == 0 and seq != 0:
+        raise ValueError(_ERROR)
+    if pn == 0 and npdu != 0:
+        raise ValueError(_ERROR)
+    if e == 0 and nxt != 0:
+        raise ValueError(_ERROR)
     if len(exts) > MAX_EXT:
         raise ValueError(_ERROR)
     body = bytearray()
     if e or s or pn:
         body += seq.to_bytes(2, "big")
         body.append(npdu)
-        body.append(exts[0][0] if exts else 0)
+        body.append(nxt)
     previous = 0
+    if exts and not e:
+        raise ValueError(_ERROR)
     for pair in exts:
         kind = int(pair[0])
         content = _hexbytes(pair[1])
         if kind <= previous or kind == 0 or len(content) > MAX_EXT_LEN:
             raise ValueError(_ERROR)
-        span = 4 * ((2 + len(content) + 3) // 4)
+        span = _OPTIONAL * ((2 + len(content) + _OPTIONAL - 1) // _OPTIONAL)
         body.append(kind)
         body.append(len(content))
         body += content
@@ -221,10 +234,8 @@ def encode_header(record):
         previous = kind
     if e:
         body += bytes(_OPTIONAL)
-    elif exts:
-        raise ValueError(_ERROR)
     total = len(body) + len(payload)
-    if _HEADER + total > MAX_OCTETS:
+    if total > MAX_OCTETS:
         raise ValueError(_ERROR)
     packet = bytearray()
     packet.append((MANDATED_VERSION << 5) | 0x10 | (e << 2) | (s << 1) | pn)
@@ -244,7 +255,7 @@ def rewrite_teid(text, teid):
     value = parse_teid(teid)
     raw = bytearray.fromhex(record["hex"])
     raw[4:8] = bytes.fromhex(value)
-    return parse_header(bytes(raw).hex())["hex"]
+    return raw.hex()
 
 
 def header_mac(record, secret):
@@ -255,8 +266,10 @@ def header_mac(record, secret):
         raise ValueError(_ERROR)
     try:
         chain = ",".join(
-            "%02x:%s" % (int(pair[0]), str(pair[1])) for pair in tuple(record["exts"])
+            "%02x:%s" % (int(pair[0]), _hexbytes(pair[1]).hex())
+            for pair in tuple(record["exts"])
         )
+        payload = _hexbytes(record["payload"]).hex()
         raw = "|".join(
             (
                 parse_teid(record["teid"]),
@@ -264,6 +277,7 @@ def header_mac(record, secret):
                 "%04x" % int(record["seq"]),
                 "%02x" % int(record["npdu"]),
                 chain,
+                payload,
             )
         ).encode("utf-8")
     except (KeyError, TypeError, ValueError):
@@ -275,7 +289,10 @@ def verify_mac(record, secret):
     """Return True only when the whole header MAC matches."""
     if not isinstance(record, dict):
         raise ValueError(_ERROR)
-    given = str(record["auth"]).strip().lower()
+    given = record.get("auth")
+    if not isinstance(given, str):
+        return False
+    given = given.lower()
     if len(given) != 64 or set(given) - _HEX:
         return False
     return hmac.compare_digest(given, header_mac(record, secret))
@@ -300,28 +317,28 @@ def evaluate(text, ctx):
     result = dict(_EMPTY)
     try:
         record = parse_header(text)
-        state = ctx["state"]
-        event = ctx["event"]
-        secret = ctx["secret"]
-        teid = parse_teid(ctx["teid"])
-        expected = ctx.get("exts")
-        auth = str(ctx["auth"]).strip().lower()
-    except (ValueError, KeyError, TypeError):
-        return result
-    if state not in STATES or event not in EVENTS:
+    except (ValueError, TypeError):
         return result
     result["teid"] = record["teid"]
     result["type"] = record["type"]
     result["seq"] = record["seq"]
     result["exts"] = tuple(kind for kind, _ in record["exts"])
     result["payload"] = record["payload"]
-    result["state"] = state
+
     result["stage"] = "teid"
     result["reason"] = "teid_mismatch"
+    try:
+        if not isinstance(ctx, dict):
+            raise TypeError
+        teid = parse_teid(ctx["teid"])
+    except (ValueError, KeyError, TypeError):
+        return result
     if record["teid"] != teid:
         return result
+
     result["stage"] = "ext"
     result["reason"] = "ext_mismatch"
+    expected = ctx.get("exts")
     if expected is not None:
         try:
             wanted = tuple(int(item) for item in expected)
@@ -329,21 +346,36 @@ def evaluate(text, ctx):
             return result
         if wanted != result["exts"]:
             return result
+
     result["stage"] = "mac"
     result["reason"] = "bad_mac"
-    if len(auth) != 64 or set(auth) - _HEX:
-        return result
     try:
-        signed = verify_mac(dict(record, auth=auth), secret)
+        auth = ctx["auth"]
+        if not isinstance(auth, str):
+            return result
+        auth = auth.lower()
+        if len(auth) != 64 or set(auth) - _HEX:
+            return result
+        signed = verify_mac(dict(record, auth=auth), ctx["secret"])
     except (ValueError, KeyError, TypeError):
         return result
     if not signed:
         return result
     result["auth_ok"] = True
+
     result["stage"] = "state"
     result["reason"] = "event_mismatch"
+    try:
+        state = ctx["state"]
+        event = ctx["event"]
+    except (KeyError, TypeError):
+        return result
+    if state not in STATES or event not in EVENTS:
+        return result
     if state not in _NEED_STATE[event]:
         return result
+    result["state"] = state
+
     result["stage"] = "transition"
     result["reason"] = "bad_transition"
     try:
@@ -351,6 +383,7 @@ def evaluate(text, ctx):
     except ValueError:
         return result
     result["state"] = settled
+
     result["stage"] = "settle"
     result["reason"] = ""
     result["verdict"] = "allow"
